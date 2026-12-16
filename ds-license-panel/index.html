@@ -3,7 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>DRAGON STELL STUDIO — Management Console</title>
+<title>DRAGON STELL STUDIO — License Management Console V5.1</title>
+<meta name="description" content="DSS STUDIO LICENSE PRO — Secure license and product management portal.">
+<meta name="theme-color" content="#040507">
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <script src="https://cdn.tailwindcss.com"></script>
 <style>
@@ -790,11 +792,41 @@ function showClientTab(tab) {
 async function api(url, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
   delete headers['x-api-secret'];
-  const r = await fetch(API + url, { credentials: 'same-origin', ...options, headers });
-  let d;
-  try { d = await r.json(); } catch { d = { success: false, message: 'Respons server tidak valid.' }; }
-  if(!r.ok || d.success === false) throw new Error(d.message || `HTTP ${r.status}`);
-  return d;
+
+  // Timeout mencegah tombol/loading menggantung jika API atau Roblox lambat.
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 30000);
+  const externalSignal = options.signal;
+  const abortFromCaller = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', abortFromCaller, { once: true });
+  }
+
+  try {
+    const requestOptions = { ...options, credentials: 'same-origin', headers, signal: controller.signal };
+    const r = await fetch(API + url, requestOptions);
+    let d;
+    try { d = await r.json(); }
+    catch { d = { success: false, message: 'Respons server tidak valid. Periksa endpoint dan deployment.' }; }
+    if (!r.ok || d.success === false) {
+      const error = new Error(d.message || `HTTP ${r.status}`);
+      error.status = r.status;
+      throw error;
+    }
+    return d;
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new Error('Permintaan timeout setelah 30 detik. Periksa koneksi atau status server.');
+    }
+    if (error instanceof TypeError) {
+      throw new Error('Tidak dapat terhubung ke server. Periksa koneksi dan alamat deployment.');
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener('abort', abortFromCaller);
+  }
 }
 
 function safe(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -966,13 +998,20 @@ async function renderClientProjects() {
       .filter(pid => !clientProjects.some(project => String(project.place_id) === String(pid)))
       .map(pid => ({ pid: String(pid), meta: null }))
   ];
-  let projectInfos = [];
-  for(const entry of entries) {
-    const info = await fetchExperienceDetails(entry.pid, entry.meta);
-    projectInfos.push({ pid: entry.pid, ...info });
+  // Ambil metadata secara paralel dengan batch kecil agar lebih cepat,
+  // tetapi tidak membanjiri Roblox API saat jumlah experience banyak.
+  const projectInfos = [];
+  const batchSize = 5;
+  for (let i = 0; i < entries.length; i += batchSize) {
+    const batch = entries.slice(i, i + batchSize);
+    const results = await Promise.all(batch.map(async entry => {
+      const info = await fetchExperienceDetails(entry.pid, entry.meta);
+      return { pid: entry.pid, ...info };
+    }));
+    projectInfos.push(...results);
   }
 
-  // Urutkan berdasarkan kunjungan terbanyak ke tersedikit
+  // Urutkan berdasarkan kunjungan terbanyak ke tersedikit.
   projectInfos.sort((a, b) => b.rawVisits - a.rawVisits);
 
   let html = '';
