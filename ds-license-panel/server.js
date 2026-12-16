@@ -14,6 +14,7 @@
 // API_SECRET
 // LOADER_SECRET (minimal 32 karakter, sama dengan DSSLicenseLoader)
 // OWNER_ROBLOX_USER_ID
+// STATIC WEBSITE: place public-facing assets in project root (sensitive files blocked)
 // ============================================================
 
 'use strict';
@@ -40,47 +41,44 @@ app.use((_req, res, next) => {
 });
 
 const rateBuckets = new Map();
+let rateLimitOperations = 0;
+const RATE_BUCKET_MAX = 20000;
+
+function sweepRateBuckets(now = Date.now()) {
+    for (const [key, bucket] of rateBuckets) {
+        if (bucket.resetAt <= now) rateBuckets.delete(key);
+    }
+}
 
 function rateLimit({ windowMs = 60_000, max = 30 } = {}) {
     return (req, res, next) => {
         const key = `${req.ip || req.socket.remoteAddress}:${req.path}`;
         const now = Date.now();
 
-        let bucket = rateBuckets.get(key);
+        if ((++rateLimitOperations & 255) === 0 || rateBuckets.size >= RATE_BUCKET_MAX) {
+            sweepRateBuckets(now);
+        }
 
+        let bucket = rateBuckets.get(key);
         if (!bucket || bucket.resetAt <= now) {
-            bucket = {
-                count: 0,
-                resetAt: now + windowMs
-            };
+            bucket = { count: 0, resetAt: now + windowMs };
         }
 
         bucket.count += 1;
         rateBuckets.set(key, bucket);
 
-        if (rateBuckets.size > 5000) {
-            for (const [k, v] of rateBuckets) {
-                if (v.resetAt <= now) rateBuckets.delete(k);
-            }
+        // Bound memory even under high-cardinality IP/path traffic.
+        if (rateBuckets.size > RATE_BUCKET_MAX) {
+            const oldestKey = rateBuckets.keys().next().value;
+            if (oldestKey !== undefined && oldestKey !== key) rateBuckets.delete(oldestKey);
         }
 
         res.setHeader('RateLimit-Limit', String(max));
-        res.setHeader(
-            'RateLimit-Remaining',
-            String(Math.max(0, max - bucket.count))
-        );
+        res.setHeader('RateLimit-Remaining', String(Math.max(0, max - bucket.count)));
 
         if (bucket.count > max) {
-            res.setHeader(
-                'Retry-After',
-                String(Math.ceil((bucket.resetAt - now) / 1000))
-            );
-
-            return sendError(
-                res,
-                429,
-                'Terlalu banyak permintaan. Coba lagi beberapa saat.'
-            );
+            res.setHeader('Retry-After', String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
+            return sendError(res, 429, 'Terlalu banyak permintaan. Coba lagi beberapa saat.');
         }
 
         next();
@@ -92,6 +90,9 @@ function rateLimit({ windowMs = 60_000, max = 30 } = {}) {
 // ============================================================
 
 const PORT = Number(process.env.PORT || 3000);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+    throw new Error('PORT harus berupa angka 1-65535.');
+}
 const API_SECRET = process.env.API_SECRET || '';
 // Secret khusus komunikasi ServerScriptService -> backend.
 // Isi sama persis dengan LOADER_SECRET di DSSLicenseLoader.
@@ -102,6 +103,9 @@ const OWNER_ROBLOX_USER_ID = String(
 );
 
 const DATABASE_URL = process.env.DATABASE_URL || '';
+if (!/^\d{1,20}$/.test(OWNER_ROBLOX_USER_ID)) {
+    throw new Error('OWNER_ROBLOX_USER_ID harus berupa angka Roblox yang valid.');
+}
 
 const COOKIE = 'dss_admin_session';
 const SESSION_MS = 8 * 60 * 60 * 1000;
@@ -150,37 +154,89 @@ const pool = new Pool({
 
 let dbInitPromise;
 
-app.use(async (_req, res, next) => {
+// ============================================================
+// STATIC WEBSITE (BACKEND FILES ARE NEVER PUBLIC)
+// ============================================================
+
+const STATIC_BLOCKED_NAMES = new Set([
+    path.basename(__filename).toLowerCase(),
+    'package.json', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml',
+    '.env', '.env.local', '.env.production', '.npmrc', '.gitignore',
+    'dockerfile', 'docker-compose.yml'
+]);
+const STATIC_BLOCKED_EXTENSIONS = new Set([
+    '.env', '.pem', '.key', '.crt', '.p12', '.pfx', '.sql', '.log',
+    '.bak', '.old', '.orig', '.swp', '.db', '.sqlite', '.md', '.txt',
+    '.yaml', '.yml', '.toml', '.ini', '.conf'
+]);
+
+app.use((req, res, next) => {
+    let decodedPath;
     try {
-        if (!dbInitPromise) {
-            dbInitPromise = initDB();
-        }
-
-        await dbInitPromise;
-        next();
-    } catch (error) {
-        console.error('[DATABASE INIT]', error.message);
-
-        dbInitPromise = null;
-
-        res.status(503).json({
-            success: false,
-            message: 'Database belum siap. Periksa DATABASE_URL.'
-        });
+        decodedPath = decodeURIComponent(req.path);
+    } catch {
+        return res.sendStatus(400);
     }
-});
 
-// ============================================================
-// STATIC WEBSITE
-// ============================================================
+    const base = path.posix.basename(decodedPath).toLowerCase();
+    const ext = path.posix.extname(base).toLowerCase();
+    if (base.startsWith('.') || STATIC_BLOCKED_NAMES.has(base) || STATIC_BLOCKED_EXTENSIONS.has(ext)) {
+        return sendError(res, 404, 'File tidak ditemukan.');
+    }
+    next();
+});
 
 app.use(express.static(__dirname, {
     index: false,
-    maxAge: '1h'
+    dotfiles: 'deny',
+    fallthrough: true,
+    maxAge: '1h',
+    setHeaders(res) {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+    }
 }));
 
 app.get('/', (_req, res) => {
     res.sendFile(path.join(__dirname, 'index.html'));
+});
+
+// Health is intentionally registered before the DB gate so it can report
+// database startup failures instead of being replaced by generic middleware.
+app.get('/health', async (_req, res) => {
+    try {
+        if (!dbInitPromise) dbInitPromise = initDB();
+        await dbInitPromise;
+        await pool.query('SELECT 1');
+        return res.json({
+            ok: true,
+            service: 'DSS STUDIO LICENSE PRO V5 CREATOR ROOT',
+            database: 'connected',
+            uptime_seconds: Math.floor(process.uptime())
+        });
+    } catch (error) {
+        dbInitPromise = null;
+        return res.status(503).json({
+            ok: false,
+            service: 'DSS STUDIO LICENSE PRO V5 CREATOR ROOT',
+            database: 'disconnected'
+        });
+    }
+});
+
+// API routes below this point require a ready PostgreSQL schema.
+app.use(async (_req, res, next) => {
+    try {
+        if (!dbInitPromise) dbInitPromise = initDB();
+        await dbInitPromise;
+        next();
+    } catch (error) {
+        console.error('[DATABASE INIT]', error.message);
+        dbInitPromise = null;
+        return res.status(503).json({
+            success: false,
+            message: 'Database belum siap. Periksa DATABASE_URL.'
+        });
+    }
 });
 
 // ============================================================
@@ -456,18 +512,17 @@ async function getRobloxGroupInfo(groupId) {
         ownerUsername: null
     };
 
+    let groupLookupSucceeded = false;
     try {
         const group = await robloxFetch(
             `https://groups.roblox.com/v1/groups/${encodeURIComponent(id)}`
         );
 
+        groupLookupSucceeded = !!group && typeof group === 'object';
         value.groupName = group?.name || null;
-
-        value.ownerUserId =
-            group?.owner?.userId != null
-                ? String(group.owner.userId)
-                : null;
-
+        value.ownerUserId = group?.owner?.userId != null
+            ? String(group.owner.userId)
+            : null;
         value.ownerUsername = group?.owner?.username || null;
     } catch (error) {
         console.warn('[GROUP LOOKUP]', id, error.message);
@@ -482,10 +537,12 @@ async function getRobloxGroupInfo(groupId) {
             thumbnail?.data?.[0]?.imageUrl || null;
     } catch {}
 
-    groupCache.set(id, {
-        value,
-        until: Date.now() + 10 * 60 * 1000
-    });
+    if (groupLookupSucceeded) {
+        groupCache.set(id, {
+            value,
+            until: Date.now() + 10 * 60 * 1000
+        });
+    }
 
     return value;
 }
@@ -1022,6 +1079,9 @@ async function clientLoginHandler(req, res) {
             verification.user.displayName ||
             verification.user.exactUsername;
 
+        const authorizedProducts = await listLicenseProducts(verification.license.id);
+        const authorizedProductIds = new Set(authorizedProducts.map(item => String(item.id)));
+
         // PROJECT EXPERIENCE PUBLIC CATALOG
         // Semua pengguna Portal Client dapat melihat semua Experience
         // yang pernah terdaftar, dari seluruh pemilik lisensi.
@@ -1054,7 +1114,7 @@ async function clientLoginHandler(req, res) {
             owner_display_name: displayName,
             owner_user_id: verification.user.userId,
 
-            owner_type: 'user',
+            owner_type: verification.group ? 'group' : 'user',
 
             license_owner_type:
                 verification.group ? 'group' : 'user',
@@ -1081,7 +1141,9 @@ async function clientLoginHandler(req, res) {
                 description: product.description,
                 price: product.price,
                 image_url: product.image_url,
-                download_url: product.download_url
+                download_url: authorizedProductIds.has(String(product.id))
+                    ? product.download_url
+                    : null
             })),
 
             owned_licenses: ownedLicenses,
@@ -1881,6 +1943,10 @@ app.put('/api/products/:id', verifyAdmin, async (req, res) => {
         .replace(/^_+|_+$/g, '')
         .slice(0, 70);
 
+    if (!code) {
+        return sendError(res, 400, 'Kode produk tidak valid.');
+    }
+
     try {
         const { rows } = await pool.query(`
             UPDATE products SET
@@ -2577,26 +2643,16 @@ app.post(
 );
 
 // ============================================================
-// HEALTH CHECK
+// REQUEST ERROR HANDLING
 // ============================================================
 
-app.get('/health', async (_req, res) => {
-    try {
-        await pool.query('SELECT 1');
-
-        return res.json({
-            ok: true,
-            service: 'DSS STUDIO LICENSE PRO V5 CREATOR ROOT',
-            database: 'connected',
-            uptime_seconds: Math.floor(process.uptime())
-        });
-    } catch {
-        return res.status(503).json({
-            ok: false,
-            service: 'DSS STUDIO LICENSE PRO V5 CREATOR ROOT',
-            database: 'disconnected'
-        });
+app.use((error, _req, res, _next) => {
+    if (res.headersSent) return;
+    if (error instanceof SyntaxError && error.status === 400 && 'body' in error) {
+        return sendError(res, 400, 'Format JSON tidak valid.');
     }
+    console.error('[EXPRESS ERROR]', error?.message || error);
+    return sendError(res, 500, 'Terjadi kesalahan server.');
 });
 
 // ============================================================
@@ -2627,17 +2683,22 @@ if (require.main === module) {
 // SHUTDOWN
 // ============================================================
 
+let shutdownPromise;
 async function shutdown() {
-    if (server) {
-        await new Promise(resolve => server.close(resolve));
-    }
-
-    await pool.end().catch(() => {});
-
-    process.exit(0);
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+        if (server) {
+            await new Promise(resolve => server.close(resolve));
+        }
+        await pool.end().catch(error => {
+            console.error('[SHUTDOWN] PostgreSQL pool close failed:', error.message);
+        });
+        process.exit(0);
+    })();
+    return shutdownPromise;
 }
 
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);
 
 module.exports = app;
