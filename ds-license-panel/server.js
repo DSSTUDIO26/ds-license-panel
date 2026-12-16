@@ -2165,12 +2165,19 @@ app.get('/api/licenses', verifyAdmin, async (_req, res) => {
 
                         owner_type: 'group',
 
+                        // Prioritaskan nama komunitas live dari Roblox.
+                        // Jika Roblox API sedang gagal, gunakan nama asli yang
+                        // tersimpan saat lisensi dibuat (owner_name), bukan ID.
                         owner_display_name:
                             group.groupName ||
-                            `Grup Roblox ${license.group_id}`,
+                            cleanText(license.owner_name, 255) ||
+                            'Komunitas Roblox',
 
                         owner_avatar_url: group.groupIconUrl,
-                        group_name: group.groupName,
+                        group_name:
+                            group.groupName ||
+                            cleanText(license.owner_name, 255) ||
+                            null,
                         group_icon_url: group.groupIconUrl,
 
                         creator_user_id:
