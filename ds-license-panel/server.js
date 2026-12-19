@@ -1,5 +1,5 @@
 // ============================================================
-// DSS STUDIO LICENSE PRO V5 CREATOR ROOT
+// DSS STUDIO LICENSE PRO V6 CREATOR ROOT
 // DRAGON STELL STUDIO
 //
 // Node.js 20+
@@ -12,8 +12,9 @@
 // ENVIRONMENT VARIABLES:
 // DATABASE_URL
 // API_SECRET
-// LOADER_SECRET (minimal 32 karakter, sama dengan DSSLicenseLoader)
+// LOADER_SECRET (minimal 32 karakter; harus sama dengan DSSLicenseLoader)
 // OWNER_ROBLOX_USER_ID
+// ROBLOX_MAX_CONCURRENT (opsional, default 4, maksimum 8)
 // STATIC WEBSITE: place public-facing assets in project root (sensitive files blocked)
 // ============================================================
 
@@ -93,10 +94,10 @@ const PORT = Number(process.env.PORT || 3000);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
     throw new Error('PORT harus berupa angka 1-65535.');
 }
-const API_SECRET = process.env.API_SECRET || '';
+const API_SECRET = String(process.env.API_SECRET || '').trim();
 // Secret khusus komunikasi ServerScriptService -> backend.
 // Isi sama persis dengan LOADER_SECRET di DSSLicenseLoader.
-const LOADER_SECRET = process.env.LOADER_SECRET || '';
+const LOADER_SECRET = String(process.env.LOADER_SECRET || '').trim();
 
 const OWNER_ROBLOX_USER_ID = String(
     process.env.OWNER_ROBLOX_USER_ID || '9262435668'
@@ -113,20 +114,29 @@ const SESSION_MS = 8 * 60 * 60 * 1000;
 const DEFAULT_IMAGE =
     'https://github.com/DSSTUDIO26/ds-license-panel/blob/main/ds-license-panel/Image/dragonstellstudio.jpeg?raw=true';
 
-if (API_SECRET.length < 32) {
-    console.error('FATAL: API_SECRET harus minimal 32 karakter.');
+const API_SECRET_CONFIGURED = API_SECRET.length >= 32;
+const LOADER_SECRET_CONFIGURED = LOADER_SECRET.length >= 32;
+
+if (!API_SECRET_CONFIGURED) {
+    console.error(
+        '[CONFIG FATAL] API_SECRET wajib diatur di Vercel Environment Variables ' +
+        'dan harus berisi minimal 32 karakter. Admin login dinonaktifkan sampai diperbaiki.'
+    );
 
     if (require.main === module) {
         process.exit(1);
     }
 }
 
-if (LOADER_SECRET.length < 32) {
-    console.error('WARNING: LOADER_SECRET belum diatur atau kurang dari 32 karakter. Endpoint game-verify akan menolak verifikasi.');
+if (!LOADER_SECRET_CONFIGURED) {
+    console.error(
+        '[CONFIG WARNING] LOADER_SECRET belum diatur atau kurang dari 32 karakter. ' +
+        'Endpoint /api/game-verify akan mengembalikan HTTP 503.'
+    );
 }
 
 if (!DATABASE_URL) {
-    console.error('FATAL: DATABASE_URL wajib diisi.');
+    console.error('[CONFIG FATAL] DATABASE_URL wajib diatur di Environment Variables.');
 
     if (require.main === module) {
         process.exit(1);
@@ -137,19 +147,58 @@ if (!DATABASE_URL) {
 // DATABASE
 // ============================================================
 
+// pg-connection-string versi baru memberi warning jika sslmode=prefer/require
+// berada di DATABASE_URL bersamaan dengan opsi ssl eksplisit. Ambil modenya,
+// hapus parameter sslmode dari URL, lalu berikan konfigurasi TLS ke pg secara
+// eksplisit agar perilakunya konsisten dan warning alias tidak muncul.
+function prepareDatabaseConnection(rawConnectionString) {
+    if (!rawConnectionString) {
+        return { connectionString: '', ssl: false };
+    }
+
+    let connectionString = rawConnectionString;
+    let urlSslMode = '';
+
+    try {
+        const parsed = new URL(rawConnectionString);
+        urlSslMode = String(parsed.searchParams.get('sslmode') || '').toLowerCase();
+        parsed.searchParams.delete('sslmode');
+        connectionString = parsed.toString();
+    } catch {
+        // Biarkan pg menampilkan error koneksi yang sesuai jika URL memang invalid.
+    }
+
+    const sslMode = String(
+        process.env.PGSSLMODE || urlSslMode || 'require'
+    ).toLowerCase();
+
+    if (sslMode === 'disable') {
+        return { connectionString, ssl: false };
+    }
+
+    const rejectUnauthorized =
+        process.env.PGSSL_REJECT_UNAUTHORIZED === 'false'
+            ? false
+            : true;
+
+    return {
+        connectionString,
+        ssl: { rejectUnauthorized }
+    };
+}
+
+const databaseConnection = prepareDatabaseConnection(DATABASE_URL);
+
 const pool = new Pool({
-    connectionString: DATABASE_URL,
-
-    ssl: process.env.PGSSLMODE === 'disable'
-        ? false
-        : {
-            rejectUnauthorized:
-                process.env.PGSSL_REJECT_UNAUTHORIZED !== 'false'
-        },
-
+    ...databaseConnection,
     max: 10,
     idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000
+    connectionTimeoutMillis: 10000,
+    allowExitOnIdle: true
+});
+
+pool.on('error', error => {
+    console.error('[POSTGRES POOL]', error.message);
 });
 
 let dbInitPromise;
@@ -209,15 +258,17 @@ app.get('/health', async (_req, res) => {
         await pool.query('SELECT 1');
         return res.json({
             ok: true,
-            service: 'DSS STUDIO LICENSE PRO V5 CREATOR ROOT',
+            service: 'DSS STUDIO LICENSE PRO V6 CREATOR ROOT',
             database: 'connected',
+            api_secret_configured: API_SECRET_CONFIGURED,
+            loader_secret_configured: LOADER_SECRET_CONFIGURED,
             uptime_seconds: Math.floor(process.uptime())
         });
     } catch (error) {
         dbInitPromise = null;
         return res.status(503).json({
             ok: false,
-            service: 'DSS STUDIO LICENSE PRO V5 CREATOR ROOT',
+            service: 'DSS STUDIO LICENSE PRO V6 CREATOR ROOT',
             database: 'disconnected'
         });
     }
@@ -348,6 +399,10 @@ function hasAdmin(req) {
 }
 
 function setAdminCookie(req, res) {
+    if (!API_SECRET_CONFIGURED) {
+        throw new Error('API_SECRET belum dikonfigurasi.');
+    }
+
     const exp = String(Date.now() + SESSION_MS);
 
     res.cookie(COOKIE, `${exp}.${sessionSig(exp)}`, {
@@ -397,30 +452,137 @@ function verifyAdmin(req, res, next) {
 }
 
 // ============================================================
-// ROBLOX API
+// ROBLOX API - CONCURRENCY LIMIT + RETRY BACKOFF
 // ============================================================
 
-async function robloxFetch(url, options = {}) {
-    const controller = new AbortController();
+// Batasi request Roblox bersamaan per instance agar lonjakan request dari
+// banyak player/admin tidak langsung membanjiri endpoint Roblox.
+const ROBLOX_MAX_CONCURRENT = Math.max(
+    1,
+    Math.min(8, Number(process.env.ROBLOX_MAX_CONCURRENT || 4))
+);
+const ROBLOX_MAX_RETRIES = 3;
+const ROBLOX_REQUEST_TIMEOUT_MS = 8000;
+let robloxActiveRequests = 0;
+const robloxWaitQueue = [];
 
-    const timer = setTimeout(() => {
-        controller.abort();
-    }, 8000);
+async function acquireRobloxSlot() {
+    if (robloxActiveRequests < ROBLOX_MAX_CONCURRENT) {
+        robloxActiveRequests += 1;
+        return;
+    }
 
-    try {
-        const response = await fetch(url, {
-            ...options,
-            signal: controller.signal
-        });
+    await new Promise(resolve => robloxWaitQueue.push(resolve));
+    // Slot berpindah langsung dari request sebelumnya ke request ini.
+}
 
-        if (!response.ok) {
-            throw new Error(`Roblox API HTTP ${response.status}`);
+function releaseRobloxSlot() {
+    const next = robloxWaitQueue.shift();
+
+    if (next) {
+        next();
+    } else {
+        robloxActiveRequests = Math.max(0, robloxActiveRequests - 1);
+    }
+}
+
+function getRetryDelay(response, attempt) {
+    const retryAfter = response?.headers?.get('retry-after');
+
+    if (retryAfter) {
+        const seconds = Number(retryAfter);
+        if (Number.isFinite(seconds) && seconds >= 0) {
+            return Math.min(8000, Math.max(250, seconds * 1000));
         }
 
-        return await response.json();
-    } finally {
-        clearTimeout(timer);
+        const retryDate = Date.parse(retryAfter);
+        if (Number.isFinite(retryDate)) {
+            return Math.min(8000, Math.max(250, retryDate - Date.now()));
+        }
     }
+
+    return Math.min(5000, 500 * (2 ** attempt));
+}
+
+function isRetryableRobloxStatus(status) {
+    return status === 429 || status === 500 ||
+        status === 502 || status === 503 || status === 504;
+}
+
+async function robloxFetch(url, options = {}) {
+    let lastError = null;
+
+    for (let attempt = 0; attempt <= ROBLOX_MAX_RETRIES; attempt += 1) {
+        await acquireRobloxSlot();
+
+        const controller = new AbortController();
+        const timer = setTimeout(
+            () => controller.abort(),
+            ROBLOX_REQUEST_TIMEOUT_MS
+        );
+
+        let retryDelay = 0;
+        let shouldRetry = false;
+
+        try {
+            const response = await fetch(url, {
+                ...options,
+                signal: controller.signal
+            });
+
+            if (!response.ok) {
+                const error = new Error(`Roblox API HTTP ${response.status}`);
+                error.statusCode = response.status;
+                lastError = error;
+
+                shouldRetry =
+                    isRetryableRobloxStatus(response.status) &&
+                    attempt < ROBLOX_MAX_RETRIES;
+
+                if (shouldRetry) {
+                    retryDelay = getRetryDelay(response, attempt);
+                } else {
+                    throw error;
+                }
+            } else {
+                return await response.json();
+            }
+        } catch (error) {
+            lastError = error;
+
+            const status = Number(error?.statusCode || 0);
+            const networkFailure =
+                !status &&
+                (
+                    error?.name === 'AbortError' ||
+                    error?.name === 'TypeError' ||
+                    /fetch failed|network|timeout|socket/i.test(String(error?.message || ''))
+                );
+
+            shouldRetry =
+                attempt < ROBLOX_MAX_RETRIES &&
+                (isRetryableRobloxStatus(status) || networkFailure);
+
+            if (shouldRetry && retryDelay <= 0) {
+                retryDelay = Math.min(5000, 500 * (2 ** attempt));
+            }
+        } finally {
+            clearTimeout(timer);
+            releaseRobloxSlot();
+        }
+
+        if (shouldRetry) {
+            // Jitter kecil mencegah banyak instance mengulang pada waktu identik.
+            const jitter = Math.floor(Math.random() * 250);
+            await new Promise(resolve =>
+                setTimeout(resolve, retryDelay + jitter)
+            );
+        } else {
+            throw lastError || new Error('Roblox API request gagal.');
+        }
+    }
+
+    throw lastError || new Error('Roblox API request gagal setelah retry.');
 }
 
 // ============================================================
@@ -480,71 +642,113 @@ async function getRobloxUserInfo(username) {
 }
 
 // ============================================================
-// ROBLOX GROUP
+// ROBLOX GROUP - CACHE + IN-FLIGHT DEDUPLICATION
 // ============================================================
 
 const groupCache = new Map();
+const groupInFlight = new Map();
+const GROUP_CACHE_TTL_MS = 10 * 60 * 1000;
+const GROUP_FAILURE_CACHE_TTL_MS = 30 * 1000;
+const GROUP_CACHE_MAX = 2000;
+
+function storeGroupCache(id, value, ttl) {
+    groupCache.delete(id);
+    groupCache.set(id, {
+        value,
+        until: Date.now() + ttl
+    });
+
+    // Batas memori untuk instance yang menangani banyak Group ID.
+    while (groupCache.size > GROUP_CACHE_MAX) {
+        const oldestKey = groupCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        groupCache.delete(oldestKey);
+    }
+}
 
 async function getRobloxGroupInfo(groupId) {
     const id = validNumericId(groupId);
 
-    if (!id) {
-        return {
-            groupId: String(groupId || ''),
-            groupName: null,
-            groupIconUrl: null,
-            ownerUserId: null,
-            ownerUsername: null
-        };
-    }
-
-    const cached = groupCache.get(id);
-
-    if (cached && cached.until > Date.now()) {
-        return cached.value;
-    }
-
-    const value = {
-        groupId: id,
+    const empty = {
+        groupId: String(groupId || ''),
         groupName: null,
         groupIconUrl: null,
         ownerUserId: null,
         ownerUsername: null
     };
 
-    let groupLookupSucceeded = false;
-    try {
-        const group = await robloxFetch(
-            `https://groups.roblox.com/v1/groups/${encodeURIComponent(id)}`
-        );
+    if (!id || id === '0') return empty;
 
-        groupLookupSucceeded = !!group && typeof group === 'object';
-        value.groupName = group?.name || null;
-        value.ownerUserId = group?.owner?.userId != null
-            ? String(group.owner.userId)
-            : null;
-        value.ownerUsername = group?.owner?.username || null;
-    } catch (error) {
-        console.warn('[GROUP LOOKUP]', id, error.message);
+    const now = Date.now();
+    const cached = groupCache.get(id);
+
+    if (cached) {
+        if (cached.until > now) return cached.value;
+        groupCache.delete(id);
     }
 
-    try {
-        const thumbnail = await robloxFetch(
-            `https://thumbnails.roblox.com/v1/groups/icons?groupIds=${encodeURIComponent(id)}&size=150x150&format=Png&isCircular=false`
-        );
-
-        value.groupIconUrl =
-            thumbnail?.data?.[0]?.imageUrl || null;
-    } catch {}
-
-    if (groupLookupSucceeded) {
-        groupCache.set(id, {
-            value,
-            until: Date.now() + 10 * 60 * 1000
-        });
+    // Jika request Group yang sama sedang berjalan, gunakan Promise yang sama.
+    if (groupInFlight.has(id)) {
+        return groupInFlight.get(id);
     }
 
-    return value;
+    const request = (async () => {
+        const value = {
+            groupId: id,
+            groupName: null,
+            groupIconUrl: null,
+            ownerUserId: null,
+            ownerUsername: null
+        };
+
+        try {
+            const group = await robloxFetch(
+                `https://groups.roblox.com/v1/groups/${encodeURIComponent(id)}`
+            );
+
+            if (!group || typeof group !== 'object' || !group.name) {
+                throw new Error('Data Group Roblox tidak lengkap.');
+            }
+
+            value.groupName = String(group.name);
+            value.ownerUserId = group?.owner?.userId != null
+                ? String(group.owner.userId)
+                : null;
+            value.ownerUsername = group?.owner?.username
+                ? String(group.owner.username)
+                : null;
+
+            // Thumbnail bersifat tambahan; kegagalannya tidak menggagalkan
+            // validasi identitas Group dan hasil utama tetap bisa di-cache.
+            try {
+                const thumbnail = await robloxFetch(
+                    `https://thumbnails.roblox.com/v1/groups/icons?groupIds=${encodeURIComponent(id)}&size=150x150&format=Png&isCircular=false`
+                );
+
+                value.groupIconUrl =
+                    thumbnail?.data?.[0]?.imageUrl || null;
+            } catch (error) {
+                console.warn('[GROUP THUMBNAIL]', id, error.message);
+            }
+
+            storeGroupCache(id, value, GROUP_CACHE_TTL_MS);
+            return value;
+        } catch (error) {
+            console.warn('[GROUP LOOKUP]', id, error.message);
+            // Cache kegagalan singkat agar request serentak/berulang tidak
+            // langsung mengulang Roblox API ketika sedang rate-limited.
+            storeGroupCache(id, value, GROUP_FAILURE_CACHE_TTL_MS);
+            return value;
+        }
+    })();
+
+    groupInFlight.set(id, request);
+
+    try {
+        return await request;
+    } finally {
+        groupInFlight.delete(id);
+    }
 }
 
 // ============================================================
@@ -552,6 +756,7 @@ async function getRobloxGroupInfo(groupId) {
 // ============================================================
 
 const ownedCommunityCache = new Map();
+const ownedCommunityInFlight = new Map();
 
 async function getOwnedRobloxCommunities(userId) {
     const id = validNumericId(userId, 20);
@@ -564,6 +769,11 @@ async function getOwnedRobloxCommunities(userId) {
         return cached.value;
     }
 
+    if (ownedCommunityInFlight.has(id)) {
+        return ownedCommunityInFlight.get(id);
+    }
+
+    const request = (async () => {
     try {
         const result = await robloxFetch(
             `https://groups.roblox.com/v2/users/${encodeURIComponent(id)}/groups/roles`
@@ -599,11 +809,23 @@ async function getOwnedRobloxCommunities(userId) {
         console.warn('[OWNED COMMUNITIES]', error.message);
         return cached?.value || [];
     }
+    })();
+
+    ownedCommunityInFlight.set(id, request);
+
+    try {
+        return await request;
+    } finally {
+        ownedCommunityInFlight.delete(id);
+    }
 }
 
 // ============================================================
 // PLACE CREATOR
 // ============================================================
+
+const placeCreatorCache = new Map();
+const placeCreatorInFlight = new Map();
 
 async function getPlaceCreator(placeId) {
     const id = validNumericId(placeId, 20);
@@ -614,6 +836,11 @@ async function getPlaceCreator(placeId) {
         throw error;
     }
 
+    const cached = placeCreatorCache.get(id);
+    if (cached && cached.until > Date.now()) return cached.value;
+    if (placeCreatorInFlight.has(id)) return placeCreatorInFlight.get(id);
+
+    const request = (async () => {
     const universe = await robloxFetch(
         `https://apis.roblox.com/universes/v1/places/${encodeURIComponent(id)}/universe`
     );
@@ -642,6 +869,25 @@ async function getPlaceCreator(placeId) {
             game?.data?.[0]?.name || `Experience #${id}`,
         visits: Number(game?.data?.[0]?.visits || 0)
     };
+
+    })();
+
+    placeCreatorInFlight.set(id, request);
+    try {
+        const value = await request;
+        placeCreatorCache.set(id, {
+            value,
+            until: Date.now() + 5 * 60 * 1000
+        });
+        while (placeCreatorCache.size > 2000) {
+            const oldestKey = placeCreatorCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            placeCreatorCache.delete(oldestKey);
+        }
+        return value;
+    } finally {
+        placeCreatorInFlight.delete(id);
+    }
 }
 // ============================================================
 // DATABASE INITIALIZATION
@@ -1190,7 +1436,7 @@ app.post(
             );
         }
 
-        if (safeEqual(credential, API_SECRET)) {
+        if (API_SECRET_CONFIGURED && safeEqual(credential, API_SECRET)) {
             try {
                 const user = await getRobloxUserInfo(username);
 
@@ -1346,7 +1592,7 @@ app.post(
 );
 
 // ============================================================
-// GAME VERIFY V5 — CREATOR ROOT + SERVER IDENTITY
+// GAME VERIFY V6 — CREATOR ROOT + SERVER IDENTITY
 //
 // Request wajib dari ServerScriptService:
 // place_id, universe_id, creator_id, creator_type, product_name
@@ -1362,7 +1608,7 @@ app.post(
     '/api/game-verify',
     rateLimit({ windowMs: 60_000, max: 60 }),
     async (req, res) => {
-        if (!LOADER_SECRET || LOADER_SECRET.length < 32) {
+        if (!LOADER_SECRET_CONFIGURED) {
             return sendError(
                 res,
                 503,
@@ -2672,7 +2918,7 @@ if (require.main === module) {
     server = app.listen(PORT, '0.0.0.0', () => {
         console.log('============================================');
         console.log('DRAGON STELL STUDIO');
-        console.log('DSS STUDIO LICENSE PRO V5 CREATOR ROOT');
+        console.log('DSS STUDIO LICENSE PRO V6 CREATOR ROOT');
         console.log('============================================');
         console.log(`Listening on port ${PORT}`);
         console.log('PostgreSQL: ENABLED');
