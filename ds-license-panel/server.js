@@ -10,7 +10,8 @@
 // DSS Roblox Server Loader
 //
 // ENVIRONMENT VARIABLES:
-// DATABASE_URL
+// SUPABASE_DATABASE_URL (prioritas utama; URL PostgreSQL Supabase)
+// DATABASE_URL (fallback/URL database lama untuk rollback)
 // API_SECRET
 // LOADER_SECRET (minimal 32 karakter; harus sama dengan DSSLicenseLoader)
 // OWNER_ROBLOX_USER_ID
@@ -103,7 +104,16 @@ const OWNER_ROBLOX_USER_ID = String(
     process.env.OWNER_ROBLOX_USER_ID || '9262435668'
 );
 
-const DATABASE_URL = process.env.DATABASE_URL || '';
+// Prioritaskan Supabase jika sudah diisi. DATABASE_URL tetap menjadi
+// fallback agar deployment lama tetap bisa berjalan saat proses perpindahan.
+const DATABASE_URL = String(
+    process.env.SUPABASE_DATABASE_URL ||
+    process.env.DATABASE_URL ||
+    ''
+).trim();
+const DATABASE_SOURCE = process.env.SUPABASE_DATABASE_URL
+    ? 'SUPABASE_DATABASE_URL'
+    : 'DATABASE_URL';
 if (!/^\d{1,20}$/.test(OWNER_ROBLOX_USER_ID)) {
     throw new Error('OWNER_ROBLOX_USER_ID harus berupa angka Roblox yang valid.');
 }
@@ -136,7 +146,7 @@ if (!LOADER_SECRET_CONFIGURED) {
 }
 
 if (!DATABASE_URL) {
-    console.error('[CONFIG FATAL] DATABASE_URL wajib diatur di Environment Variables.');
+    console.error('[CONFIG FATAL] SUPABASE_DATABASE_URL atau DATABASE_URL wajib diatur di Environment Variables.');
 
     if (require.main === module) {
         process.exit(1);
@@ -260,6 +270,7 @@ app.get('/health', async (_req, res) => {
             ok: true,
             service: 'DSS STUDIO LICENSE PRO V6 CREATOR ROOT',
             database: 'connected',
+            database_source: DATABASE_SOURCE,
             api_secret_configured: API_SECRET_CONFIGURED,
             loader_secret_configured: LOADER_SECRET_CONFIGURED,
             uptime_seconds: Math.floor(process.uptime())
@@ -285,7 +296,7 @@ app.use(async (_req, res, next) => {
         dbInitPromise = null;
         return res.status(503).json({
             success: false,
-            message: 'Database belum siap. Periksa DATABASE_URL.'
+            message: 'Database belum siap. Periksa koneksi Supabase/PostgreSQL pada Environment Variables.'
         });
     }
 });
