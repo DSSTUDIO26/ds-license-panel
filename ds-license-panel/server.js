@@ -103,7 +103,14 @@ const OWNER_ROBLOX_USER_ID = String(
     process.env.OWNER_ROBLOX_USER_ID || '9262435668'
 );
 
-const SUPABASE_DATABASE_URL = String(process.env.SUPABASE_DATABASE_URL || '').trim();
+// Supabase PostgreSQL connection string. SUPABASE_DATABASE_URL is the
+// preferred name; DATABASE_URL and POSTGRES_URL are accepted as fallbacks.
+const SUPABASE_DATABASE_URL = String(
+    process.env.SUPABASE_DATABASE_URL ||
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    ''
+).trim();
 if (!/^\d{1,20}$/.test(OWNER_ROBLOX_USER_ID)) {
     throw new Error('OWNER_ROBLOX_USER_ID harus berupa angka Roblox yang valid.');
 }
@@ -147,43 +154,66 @@ if (!SUPABASE_DATABASE_URL) {
 // DATABASE
 // ============================================================
 
-// pg-connection-string versi baru memberi warning jika sslmode=prefer/require
-// berada di SUPABASE_DATABASE_URL bersamaan dengan opsi ssl eksplisit. Ambil modenya,
-// hapus parameter sslmode dari URL, lalu berikan konfigurasi TLS ke pg secara
-// eksplisit agar perilakunya konsisten dan warning alias tidak muncul.
+// Supabase PostgreSQL connection settings.
+// For Vercel/serverless, use Supabase Connect -> Transaction pooler.
+// Keep TLS verification enabled. If Node does not trust the certificate chain,
+// provide Supabase's database root certificate in SUPABASE_DB_SSL_CA.
 function prepareDatabaseConnection(rawConnectionString) {
     if (!rawConnectionString) {
-        return { connectionString: '', ssl: false };
+        throw new Error('SUPABASE_DATABASE_URL belum diatur.');
     }
 
-    let connectionString = rawConnectionString;
-    let urlSslMode = '';
-
+    let parsed;
     try {
-        const parsed = new URL(rawConnectionString);
-        urlSslMode = String(parsed.searchParams.get('sslmode') || '').toLowerCase();
-        parsed.searchParams.delete('sslmode');
-        connectionString = parsed.toString();
+        parsed = new URL(rawConnectionString);
     } catch {
-        // Biarkan pg menampilkan error koneksi yang sesuai jika URL memang invalid.
+        throw new Error('Connection string Supabase tidak valid. Salin ulang dari Supabase > Connect.');
     }
 
-    const sslMode = String(
-        process.env.PGSSLMODE || urlSslMode || 'require'
-    ).toLowerCase();
+    if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) {
+        throw new Error('SUPABASE_DATABASE_URL harus menggunakan protokol postgres:// atau postgresql://.');
+    }
+
+    if (!parsed.hostname || parsed.hostname.toLowerCase() === 'base') {
+        throw new Error(
+            `Hostname database tidak valid (${parsed.hostname || 'kosong'}). ` +
+            'Gunakan hostname persis dari Supabase > Connect; jangan gunakan "base".'
+        );
+    }
+
+    // SSL parameters are configured explicitly below. Removing these URL
+    // parameters prevents node-postgres from overriding the explicit TLS object.
+    parsed.searchParams.delete('sslmode');
+    parsed.searchParams.delete('sslrootcert');
+    parsed.searchParams.delete('sslcert');
+    parsed.searchParams.delete('sslkey');
+
+    const connectionString = parsed.toString();
+    const sslMode = String(process.env.PGSSLMODE || 'require').trim().toLowerCase();
 
     if (sslMode === 'disable') {
-        return { connectionString, ssl: false };
+        throw new Error('SSL database tidak boleh dinonaktifkan untuk koneksi Supabase produksi.');
     }
 
-    const rejectUnauthorized =
-        process.env.PGSSL_REJECT_UNAUTHORIZED === 'false'
-            ? false
-            : true;
+    // Optional PEM certificate copied from Supabase Database Settings > SSL
+    // Configuration. It may be stored as a multiline PEM or base64 text.
+    const rawCa = String(process.env.SUPABASE_DB_SSL_CA || '').trim();
+    let ca;
+    if (rawCa) {
+        ca = rawCa.includes('-----BEGIN CERTIFICATE-----')
+            ? rawCa.replace(/\\n/g, '\n')
+            : Buffer.from(rawCa, 'base64').toString('utf8');
+        if (!ca.includes('-----BEGIN CERTIFICATE-----')) {
+            throw new Error('SUPABASE_DB_SSL_CA bukan sertifikat PEM/base64 yang valid.');
+        }
+    }
 
     return {
         connectionString,
-        ssl: { rejectUnauthorized }
+        ssl: {
+            rejectUnauthorized: true,
+            ...(ca ? { ca } : {})
+        }
     };
 }
 
@@ -191,8 +221,9 @@ const databaseConnection = prepareDatabaseConnection(SUPABASE_DATABASE_URL);
 
 const pool = new Pool({
     ...databaseConnection,
-    max: 10,
-    idleTimeoutMillis: 30000,
+    // Supabase recommends a small client-side pool for serverless functions.
+    max: 1,
+    idleTimeoutMillis: 10000,
     connectionTimeoutMillis: 10000,
     allowExitOnIdle: true
 });
