@@ -10,8 +10,7 @@
 // DSS Roblox Server Loader
 //
 // ENVIRONMENT VARIABLES:
-// SUPABASE_DATABASE_URL (prioritas utama; URL PostgreSQL Supabase)
-// DATABASE_URL (fallback/URL database lama untuk rollback)
+// SUPABASE_DATABASE_URL (Supabase menjadi database utama)
 // API_SECRET
 // LOADER_SECRET (minimal 32 karakter; harus sama dengan DSSLicenseLoader)
 // OWNER_ROBLOX_USER_ID
@@ -104,16 +103,7 @@ const OWNER_ROBLOX_USER_ID = String(
     process.env.OWNER_ROBLOX_USER_ID || '9262435668'
 );
 
-// Prioritaskan Supabase jika sudah diisi. DATABASE_URL tetap menjadi
-// fallback agar deployment lama tetap bisa berjalan saat proses perpindahan.
-const DATABASE_URL = String(
-    process.env.SUPABASE_DATABASE_URL ||
-    process.env.DATABASE_URL ||
-    ''
-).trim();
-const DATABASE_SOURCE = process.env.SUPABASE_DATABASE_URL
-    ? 'SUPABASE_DATABASE_URL'
-    : 'DATABASE_URL';
+const SUPABASE_DATABASE_URL = String(process.env.SUPABASE_DATABASE_URL || '').trim();
 if (!/^\d{1,20}$/.test(OWNER_ROBLOX_USER_ID)) {
     throw new Error('OWNER_ROBLOX_USER_ID harus berupa angka Roblox yang valid.');
 }
@@ -145,8 +135,8 @@ if (!LOADER_SECRET_CONFIGURED) {
     );
 }
 
-if (!DATABASE_URL) {
-    console.error('[CONFIG FATAL] SUPABASE_DATABASE_URL atau DATABASE_URL wajib diatur di Environment Variables.');
+if (!SUPABASE_DATABASE_URL) {
+    console.error('[CONFIG FATAL] SUPABASE_DATABASE_URL wajib diatur di Vercel Environment Variables.');
 
     if (require.main === module) {
         process.exit(1);
@@ -158,7 +148,7 @@ if (!DATABASE_URL) {
 // ============================================================
 
 // pg-connection-string versi baru memberi warning jika sslmode=prefer/require
-// berada di DATABASE_URL bersamaan dengan opsi ssl eksplisit. Ambil modenya,
+// berada di SUPABASE_DATABASE_URL bersamaan dengan opsi ssl eksplisit. Ambil modenya,
 // hapus parameter sslmode dari URL, lalu berikan konfigurasi TLS ke pg secara
 // eksplisit agar perilakunya konsisten dan warning alias tidak muncul.
 function prepareDatabaseConnection(rawConnectionString) {
@@ -197,7 +187,7 @@ function prepareDatabaseConnection(rawConnectionString) {
     };
 }
 
-const databaseConnection = prepareDatabaseConnection(DATABASE_URL);
+const databaseConnection = prepareDatabaseConnection(SUPABASE_DATABASE_URL);
 
 const pool = new Pool({
     ...databaseConnection,
@@ -270,7 +260,6 @@ app.get('/health', async (_req, res) => {
             ok: true,
             service: 'DSS STUDIO LICENSE PRO V6 CREATOR ROOT',
             database: 'connected',
-            database_source: DATABASE_SOURCE,
             api_secret_configured: API_SECRET_CONFIGURED,
             loader_secret_configured: LOADER_SECRET_CONFIGURED,
             uptime_seconds: Math.floor(process.uptime())
@@ -296,7 +285,7 @@ app.use(async (_req, res, next) => {
         dbInitPromise = null;
         return res.status(503).json({
             success: false,
-            message: 'Database belum siap. Periksa koneksi Supabase/PostgreSQL pada Environment Variables.'
+            message: 'Database belum siap. Periksa SUPABASE_DATABASE_URL.'
         });
     }
 });
